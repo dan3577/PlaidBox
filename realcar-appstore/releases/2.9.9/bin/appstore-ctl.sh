@@ -22,15 +22,38 @@ jq() {
     local args=() files=() big_jsons=()
     local filter_seen=0 filter_idx=-1 has_null_in=0 has_slurp=0 has_raw_in=0
     local filter_prefix=""
+    local _a _pre_raw=0 _skip=0
+    for _a in "$@"; do
+        if [ "$_skip" -gt 0 ]; then
+            _skip=$((_skip - 1))
+            continue
+        fi
+        case "$_a" in
+            --) break ;;
+            --arg|--argjson) _skip=2 ;;
+            --indent) _skip=1 ;;
+            --raw-input) _pre_raw=1 ;;
+            -?*) case "$_a" in *R*) _pre_raw=1 ;; esac ;;
+            *) break ;;
+        esac
+    done
     while [ $# -gt 0 ]; do
         if [ "$filter_seen" -eq 0 ]; then
             case "$1" in
                 --arg)
-                    args+=("$1" "${2:-}" "${3:-}")
+                    if [ "$_pre_raw" -eq 0 ] && [ "${#3}" -ge 16384 ]; then
+                        local _enc_s=""
+                        _enc_s="$(printf '%s' "${3:-}" | /usr/bin/jq -Rs '.' 8>&- 9>&- | /bin/cat 2>/dev/null)" || return 2
+                        [ -n "$_enc_s" ] || _enc_s='""'
+                        big_jsons+=("$_enc_s")
+                        filter_prefix="${filter_prefix}(input) as \$${2:-} | "
+                    else
+                        args+=("$1" "${2:-}" "${3:-}")
+                    fi
                     shift 3 || break
                     ;;
                 --argjson)
-                    if [ "${#3}" -ge 16384 ]; then
+                    if [ "$_pre_raw" -eq 0 ] && [ "${#3}" -ge 16384 ]; then
                         big_jsons+=("${3:-}")
                         filter_prefix="${filter_prefix}(input) as \$${2:-} | "
                     else
@@ -207,13 +230,97 @@ jq() {
 }
 
 STORE_DIR="${APPSTORE_DIR:-/opt/games/usr/appstore}"
-CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.9.8")"
+CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.9.9")"
 REL_DIR="$STORE_DIR/releases/$CUR_VER"
 RUN_DIR="/run/appstore"
 
 mark_lifecycle_transition() {
     mkdir -p "$RUN_DIR" 2>/dev/null || true
     : > "$RUN_DIR/lifecycle.transition" 2>/dev/null || true
+}
+
+relax_xpin_if_writable() {
+    if [ -w /sys/kernel/security/xpin/enforce ]; then
+        echo 0 > /sys/kernel/security/xpin/enforce 2>/dev/null || true
+    fi
+}
+
+is_under_subreaper() {
+    [ -f "$RUN_DIR/supervisor.pid" ] || return 1
+    local spid cur hop ppid
+    spid="$(cat "$RUN_DIR/supervisor.pid" 2>/dev/null | tr -dc '0-9' || true)"
+    [ -n "$spid" ] && kill -0 "$spid" 2>/dev/null || return 1
+    cur="${BASHPID:-$$}"
+    for hop in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+        [ "$cur" = "$spid" ] && return 0
+        [ "$cur" -le 1 ] 2>/dev/null && return 1
+        ppid="$(awk '/^PPid:/ {print $2; exit}' "/proc/$cur/status" 2>/dev/null || echo 0)"
+        [ -n "$ppid" ] && [ "$ppid" -gt 0 ] 2>/dev/null || return 1
+        cur="$ppid"
+    done
+    return 1
+}
+
+# Run a command with anonymous pipefs stdout/stderr (Tesla AppArmor usr.bin.jq compatible)
+# while guaranteeing immediate return when timeout/command exits even if a setsid grandchild leaks fd 1/2.
+run_pipe_cmd_bounded_timeout() {
+    local sec="$1" out_var="$2" rc_var="$3"
+    shift 3
+    mkdir -p "$RUN_DIR" 2>/dev/null || true
+    find "$RUN_DIR" -maxdepth 1 -name 'pipe.out.*' -mmin +5 -delete 2>/dev/null || true
+    local tmpf sentinel _rc=0 _out=""
+    tmpf="$(mktemp "$RUN_DIR/pipe.out.XXXXXX")"
+    if [ -r /proc/sys/kernel/random/uuid ]; then
+        sentinel="__PB_PIPE_DONE_$(tr -d '-' < /proc/sys/kernel/random/uuid 2>/dev/null || printf '%s_%s_%s' "$RANDOM" "$RANDOM" "$$")_"
+    else
+        sentinel="__PB_PIPE_DONE_${RANDOM}_${RANDOM}_$$_"
+    fi
+    (
+        {
+            _c_rc=0
+            APPSTORE_LOCK_HELD=0 timeout -k 1 "$sec" "$@" </dev/null 2>&1 6>&- 7>&- 8>&- 9>&- || _c_rc=$?
+            printf '\n%s%d\n' "$sentinel" "$_c_rc"
+        } | LC_ALL=C awk -v out="$tmpf" -v mark="$sentinel" -v mlen="${#sentinel}" -v maxb=262144 '
+            index($0, mark) == 1 {
+                rc = substr($0, mlen + 1)
+                print rc > (out ".rc")
+                close(out)
+                close(out ".rc")
+                exit 0
+            }
+            {
+                if (bytes < maxb) {
+                    chunk = (n > 0 ? "\n" : "") $0
+                    rem = maxb - bytes
+                    if (length(chunk) > rem) {
+                        chunk = substr(chunk, 1, rem)
+                    }
+                    printf "%s", chunk > out
+                    bytes += length(chunk)
+                }
+                n++
+            }
+            END { close(out) }
+        '
+    ) 2>/dev/null || true
+    if [ -f "${tmpf}.rc" ]; then
+        _rc="$(cat "${tmpf}.rc" 2>/dev/null | tr -dc '0-9' || echo 1)"
+        [ -n "$_rc" ] || _rc=1
+    else
+        _rc=1
+    fi
+    if [ -f "$tmpf" ]; then
+        _out="$(head -c 262144 "$tmpf" 2>/dev/null || true)"
+    fi
+    rm -f "$tmpf" "${tmpf}.rc" 2>/dev/null || true
+    printf -v "$out_var" '%s' "$_out"
+    printf -v "$rc_var" '%s' "$_rc"
+}
+
+app_keeps_service_on_switch_off() {
+    local aid="$1"
+    [ "$aid" = "tesla.toolbox" ] && return 0
+    jq -e --arg id "$aid" '.[$id].switch_meta.keep_service_on_switch_off == true' "$INSTALLED_FILE" >/dev/null 2>&1
 }
 STATE_LOCK="$RUN_DIR/state.lock"
 STATE_DIR="$STORE_DIR/state"
@@ -624,7 +731,7 @@ plaidbox_client_hdr() {
             fwv="$(echo "$vp" | jq -r '.firmware_version // "unknown"' 2>/dev/null || echo unknown)"
         fi
     fi
-    printf 'X-PlaidBox-Client: PlaidBox/%s; platform=%s; model=%s; fw=%s' "${CUR_VER:-2.8.9}" "$plat" "$vmod" "$fwv"
+    printf 'X-PlaidBox-Client: PlaidBox/%s; platform=%s; model=%s; fw=%s' "${CUR_VER:-2.9.9}" "$plat" "$vmod" "$fwv"
 }
 
 CF_BEST_IP_CACHE="/run/appstore/cf_best_ip"
@@ -1472,7 +1579,7 @@ stop_service_one() {
         mkdir -p "$RUN_DIR/bin"
         cp -f "$app_dir/backend/helper.sh" "$hstop"
         chmod 755 "$hstop"
-        APPSTORE_LOCK_HELD=0 timeout 5 /bin/bash "$hstop" "on-${mode}" </dev/null >/dev/null 2>&1 6>&- 7>&- 8>&- 9>&- || true
+        { APPSTORE_LOCK_HELD=0 timeout -k 1 8 /bin/bash "$hstop" "on-${mode}" </dev/null >/dev/null 2>&1 6>&- 7>&- 8>&- 9>&-; } 2>/dev/null || true
         rm -f "$hstop"
     fi
     if [ -n "$app_dir" ] && [ -f "$app_dir/service/stop" ]; then
@@ -1480,7 +1587,7 @@ stop_service_one() {
         mkdir -p "$RUN_DIR/bin"
         cp -f "$app_dir/service/stop" "$sstop"
         chmod 755 "$sstop"
-        APPSTORE_LOCK_HELD=0 timeout 5 /bin/bash "$sstop" "$mode" </dev/null >/dev/null 2>&1 6>&- 7>&- 8>&- 9>&- || true
+        { APPSTORE_LOCK_HELD=0 timeout -k 1 8 /bin/bash "$sstop" "$mode" </dev/null >/dev/null 2>&1 6>&- 7>&- 8>&- 9>&-; } 2>/dev/null || true
         rm -f "$sstop"
     fi
 
@@ -1500,6 +1607,7 @@ stop_service_one() {
         fi
         rm -f "$pfile"
     fi
+    rm -f "$RUN_DIR/services/$app_id/.active" 2>/dev/null || true
 }
 
 stop_all_services() {
@@ -1533,22 +1641,38 @@ sync_services() {
             [ -f "$svc_src/run" ] || continue
             perm_level="$(jq -r --arg id "$app_id" '.[$id].permission_level // "L1"' "$INSTALLED_FILE")"
             sw_en="$(jq -r --arg id "$app_id" 'if .[$id].switch_enabled == false then "false" else "true" end' "$INSTALLED_FILE")"
-            if [ "$perm_level" != "L4" ] || [ "$sw_en" = "false" ]; then
-                stop_service_one "$app_id" "stop"
-                continue
-            fi
             local dst="$RUN_DIR/services/$app_id"
             local pfile="$dst/service.pid"
+            if [ "$perm_level" != "L4" ] || { [ "$sw_en" = "false" ] && ! app_keeps_service_on_switch_off "$app_id"; }; then
+                if [ -f "$pfile" ] || [ -f "$dst/.active" ]; then
+                    stop_service_one "$app_id" "stop"
+                fi
+                continue
+            fi
             if [ -f "$pfile" ]; then
                 local oldpid
                 oldpid="$(cat "$pfile" 2>/dev/null || true)"
                 if [ -n "$oldpid" ] && kill -0 "$oldpid" 2>/dev/null; then
-                    continue
+                    if is_under_subreaper; then
+                        local old_ppid
+                        old_ppid="$(awk '/^PPid:/ {print $2; exit}' "/proc/$oldpid/status" 2>/dev/null || echo 0)"
+                        if [ "$old_ppid" = "1" ]; then
+                            # Re-adopt orphaned PPID=1 L4 companion service into appstore-supervisor subreaper
+                            stop_service_one "$app_id" "restart"
+                        else
+                            : > "$dst/.active" 2>/dev/null || true
+                            continue
+                        fi
+                    else
+                        : > "$dst/.active" 2>/dev/null || true
+                        continue
+                    fi
                 fi
             fi
             mkdir -p "$dst"
             cp -a "$svc_src"/. "$dst/"
             chmod 755 "$dst/run"
+            : > "$dst/.active" 2>/dev/null || true
             (
                 APPSTORE_LOCK_HELD=0
                 export APPSTORE_LOCK_HELD
@@ -1568,29 +1692,45 @@ start_statusbar() {
         local oldpid
         oldpid="$(cat "$STATUSBAR_PIDFILE" 2>/dev/null || true)"
         if [ -n "$oldpid" ] && kill -0 "$oldpid" 2>/dev/null; then
-            return 0
+            if is_under_subreaper; then
+                local old_ppid
+                old_ppid="$(awk '/^PPid:/ {print $2; exit}' "/proc/$oldpid/status" 2>/dev/null || echo 0)"
+                if [ "$old_ppid" = "1" ]; then
+                    # Re-adopt orphaned PPID=1 statusbar into appstore-supervisor subreaper so runmode_helper cannot SIGKILL it
+                    mark_lifecycle_transition
+                    stop_statusbar
+                else
+                    return 0
+                fi
+            else
+                return 0
+            fi
         fi
     fi
     if [ ! -f "$src_bin" ]; then
         echo "[statusbar] ERROR: missing native C11 binary $src_bin" >> "$STATUSBAR_LOG" 2>&1 || true
         return 1
     fi
-    mkdir -p "$RUN_DIR/bin"
-    local tmp_sb="$RUN_DIR/bin/plaidbox-statusbar.stage.$$"
-    cp -f "$src_bin" "$tmp_sb"
-    chmod 755 "$tmp_sb"
-    if ! "$tmp_sb" --version >/dev/null 2>&1; then
-        rm -f "$tmp_sb"
-        local xpin_st
-        xpin_st="$(cat /sys/kernel/security/xpin/enforce 2>/dev/null || echo unknown)"
-        echo "[statusbar] ERROR: 无法执行自有二进制 plaidbox-statusbar (xpin/enforce=${xpin_st})，已中止启动（不再回退脚本拼装）" >> "$STATUSBAR_LOG" 2>&1 || true
-        return 1
+    mkdir -p "$RUN_DIR/bin" "$RUN_DIR/fontcache"
+    if [ ! -x "$RUN_DIR/bin/plaidbox-statusbar" ] || ! cmp -s "$src_bin" "$RUN_DIR/bin/plaidbox-statusbar" 2>/dev/null; then
+        relax_xpin_if_writable
+        local tmp_sb="$RUN_DIR/bin/plaidbox-statusbar.stage.$$"
+        cp -f "$src_bin" "$tmp_sb"
+        chmod 755 "$tmp_sb"
+        if ! "$tmp_sb" --version >/dev/null 2>&1; then
+            rm -f "$tmp_sb"
+            local xpin_st
+            xpin_st="$(cat /sys/kernel/security/xpin/enforce 2>/dev/null || echo unknown)"
+            echo "[statusbar] ERROR: 无法执行自有二进制 plaidbox-statusbar (xpin/enforce=${xpin_st})，已中止启动（不再回退脚本拼装）" >> "$STATUSBAR_LOG" 2>&1 || true
+            return 1
+        fi
+        mv -f "$tmp_sb" "$RUN_DIR/bin/plaidbox-statusbar"
     fi
-    mv -f "$tmp_sb" "$RUN_DIR/bin/plaidbox-statusbar"
     (
         APPSTORE_LOCK_HELD=0
         DISPLAY=:0
-        export APPSTORE_LOCK_HELD DISPLAY
+        XDG_CACHE_HOME="$RUN_DIR/fontcache"
+        export APPSTORE_LOCK_HELD DISPLAY XDG_CACHE_HOME
         exec </dev/null >> "$STATUSBAR_LOG" 2>&1 6>&- 7>&- 8>&- 9>&-
         nohup "$RUN_DIR/bin/plaidbox-statusbar" &
         echo "$!" > "$STATUSBAR_PIDFILE"
@@ -1617,7 +1757,7 @@ stop_statusbar() {
     pkill -f 'feh.*--title TeslaTest' 2>/dev/null || true
     pkill -f 'gst-launch-1.0.*--prog-name=TeslaTest' 2>/dev/null || true
     pkill -f 'evtest /dev/input/' 2>/dev/null || true
-    rm -f "$RUN_DIR/statusbar.lock" "$RUN_DIR/sb_pill.png" "$RUN_DIR/sb_pop.png" "$RUN_DIR/sb_touch.fifo" "$RUN_DIR/sb_state.json" 2>/dev/null || true
+    rm -f "$RUN_DIR/sb_pill.png" "$RUN_DIR/sb_pop.png" "$RUN_DIR/sb_touch.fifo" "$RUN_DIR/sb_state.json" 2>/dev/null || true
 }
 
 cleanup_legacy_native_mounts() {
@@ -1973,11 +2113,11 @@ cmd_statusbar_action() {
     [[ "$action" =~ ^[a-zA-Z0-9_.-]{1,48}$ ]] || die_json 1 "无效 action: $action"
 
     printf '%s\n' "$action" > "$STATUSBAR_DIR/${app_id}.cmd"
-    local out=""
+    local out="" _sb_rc=0
     if [ -f "$WEBAPPS_DIR/$app_id/backend/helper.sh" ]; then
         cp -f "$WEBAPPS_DIR/$app_id/backend/helper.sh" "$RUN_DIR/bin/helper-${app_id}.sh"
         chmod 755 "$RUN_DIR/bin/helper-${app_id}.sh"
-        out="$(APPSTORE_LOCK_HELD=0 timeout 8 /bin/bash "$RUN_DIR/bin/helper-${app_id}.sh" "statusbar-${action}" </dev/null 2>&1 6>&- 7>&- 8>&- 9>&- || true)"
+        run_pipe_cmd_bounded_timeout 8 out _sb_rc /bin/bash "$RUN_DIR/bin/helper-${app_id}.sh" "statusbar-${action}"
     fi
     jq -n --arg id "$app_id" --arg act "$action" --arg out "$out" \
         '{ok:true, app_id:$id, action:$act, output:$out, message:("已执行顶栏动作: " + $id + " (" + $act + ")")}'
@@ -2008,7 +2148,7 @@ sync_one_switch() {
         cp -f "$app_dir/backend/helper.sh" "$htmp"
         chmod 755 "$htmp"
         mv -f "$htmp" "$RUN_DIR/bin/helper-${app_id}.sh"
-        APPSTORE_LOCK_HELD=0 timeout 6 /bin/bash "$RUN_DIR/bin/helper-${app_id}.sh" "switch-status" </dev/null >/dev/null 2>&1 6>&- 7>&- 8>&- 9>&- || true
+        { APPSTORE_LOCK_HELD=0 timeout -k 1 8 /bin/bash "$RUN_DIR/bin/helper-${app_id}.sh" "switch-status" </dev/null >/dev/null 2>&1 6>&- 7>&- 8>&- 9>&-; } 2>/dev/null || true
     fi
 
     # Fallback synthesis for L4 companion-service apps without custom switch-status
@@ -2101,14 +2241,14 @@ cmd_switch_toggle() {
     [ -d "$app_dir" ] || app_dir="$SERVICES_DIR/$parent_id"
     [ -d "$app_dir" ] || die_json 1 "开关组件未安装: $parent_id"
 
-    local handled=0 out=""
+    local handled=0 out="" _sw_rc=0
     if [ "$is_sub" -eq 1 ]; then
         [ -f "$app_dir/backend/helper.sh" ] || die_json 1 "子开关宿主缺少 helper.sh: $parent_id"
         local htmp="$RUN_DIR/bin/helper-${parent_id}.sh.tmp.$$"
         cp -f "$app_dir/backend/helper.sh" "$htmp"
         chmod 755 "$htmp"
         mv -f "$htmp" "$RUN_DIR/bin/helper-${parent_id}.sh"
-        out="$(APPSTORE_LOCK_HELD=0 timeout 12 /bin/bash "$RUN_DIR/bin/helper-${parent_id}.sh" "subswitch-${action}" "$sub_id" </dev/null 2>&1 6>&- 7>&- 8>&- 9>&- || true)"
+        run_pipe_cmd_bounded_timeout 12 out _sw_rc /bin/bash "$RUN_DIR/bin/helper-${parent_id}.sh" "subswitch-${action}" "$sub_id"
         handled=1
         sync_one_switch "$parent_id"
     elif [ -f "$app_dir/backend/helper.sh" ] && grep -qE "switch-toggle|switch-status" "$app_dir/backend/helper.sh" 2>/dev/null; then
@@ -2116,7 +2256,7 @@ cmd_switch_toggle() {
         cp -f "$app_dir/backend/helper.sh" "$htmp"
         chmod 755 "$htmp"
         mv -f "$htmp" "$RUN_DIR/bin/helper-${app_id}.sh"
-        out="$(APPSTORE_LOCK_HELD=0 timeout 8 /bin/bash "$RUN_DIR/bin/helper-${app_id}.sh" "switch-${action}" </dev/null 2>&1 6>&- 7>&- 8>&- 9>&- || true)"
+        run_pipe_cmd_bounded_timeout 8 out _sw_rc /bin/bash "$RUN_DIR/bin/helper-${app_id}.sh" "switch-${action}"
         handled=1
     fi
 
@@ -2144,6 +2284,7 @@ cmd_switch_toggle() {
                 mkdir -p "$dst"
                 cp -a "$app_dir/service"/. "$dst/"
                 chmod 755 "$dst/run"
+                : > "$dst/.active" 2>/dev/null || true
                 (
                     APPSTORE_LOCK_HELD=0
                     export APPSTORE_LOCK_HELD
@@ -2159,7 +2300,9 @@ cmd_switch_toggle() {
                 write_switch_state_json "$app_id" "$title" "$sub_off" "false"
             fi
         else
-            sync_one_switch "$app_id"
+            if [ ! -f "$SWITCHES_DIR/${app_id}.json" ] || [ "$_sw_rc" -ne 0 ]; then
+                sync_one_switch "$app_id"
+            fi
         fi
     fi
 
@@ -2176,7 +2319,7 @@ cmd_switch_toggle() {
             jq --arg id "$app_id" --argjson en "$en_bool" '.[$id].switch_enabled = $en' "$INSTALLED_FILE" > "$stmp" && mv -f "$stmp" "$INSTALLED_FILE"
         fi
         if [ "$handled" -eq 1 ]; then
-            if [ "$en_bool" = "false" ]; then
+            if [ "$en_bool" = "false" ] && ! app_keeps_service_on_switch_off "$app_id"; then
                 stop_service_one "$app_id" "stop"
                 # Preserve switch JSON written by helper (off state)
                 printf '%s\n' "$sw_obj" > "$SWITCHES_DIR/${app_id}.json.tmp.$$" && mv -f "$SWITCHES_DIR/${app_id}.json.tmp.$$" "$SWITCHES_DIR/${app_id}.json"
@@ -2289,6 +2432,10 @@ stage_daemon_bin() {
         return 1
     fi
     mkdir -p "$RUN_DIR/bin"
+    if [ -x "$RUN_DIR/bin/appstore-daemon" ] && cmp -s "$src_bin" "$RUN_DIR/bin/appstore-daemon" 2>/dev/null; then
+        return 0
+    fi
+    relax_xpin_if_writable
     local tmp_bin="$RUN_DIR/bin/appstore-daemon.stage.$$"
     cp -f "$src_bin" "$tmp_bin"
     chmod 755 "$tmp_bin"
@@ -2318,8 +2465,31 @@ is_daemon_live() {
     return 1
 }
 
+clear_stale_pair_fw_rules() {
+    command -v iptables >/dev/null 2>&1 || return 0
+    local cur_in="" p i
+    cur_in="$(iptables -w 2 -S INPUT 2>/dev/null)" || return 0
+    case "$cur_in" in
+        *"--dport 4951"[0-9]" "*|*"--dport 4951"[0-9]$'\n'*|*"--dport 4951"[0-9]) ;;
+        *) return 0 ;;
+    esac
+    for p in 49510 49511 49512 49513 49514 49515 49516 49517 49518 49519; do
+        case "$cur_in" in
+            *"--dport ${p} "*|*"--dport ${p}"$'\n'*|*"--dport ${p}")
+                for i in 1 2 3 4; do
+                    iptables -w 2 -D INPUT -p tcp --dport "$p" -j ACCEPT 2>/dev/null || break
+                done
+                ;;
+        esac
+    done
+}
+
 start_daemon() {
     escape_restricted_cgroup
+    if is_daemon_live && [ -x "$RUN_DIR/bin/appstore-daemon" ]; then
+        setup_runit_persistence
+        return 0
+    fi
     stage_daemon_bin || return 1
 
     # Always keep native runit persistence wired in /run/runit/runsvdir so runmode_helper never kills PlaidBox
@@ -2328,6 +2498,7 @@ start_daemon() {
     if is_daemon_live; then
         return 0
     fi
+    clear_stale_pair_fw_rules
 
     # If supervisor is already alive (e.g. respawning inner daemon after inner-only bounce),
     # wait for it rather than spawning a competing supervisor.
@@ -2692,6 +2863,7 @@ cmd_confirm_boot_healthy() {
 
 cmd_boot_enable() {
     ensure_dirs
+    acquire_state_lock
     local now_ts
     now_ts="$(date -Iseconds)"
 
@@ -2737,9 +2909,7 @@ cmd_boot_enable() {
     snapshot_stock_once
     sync_webapps
     start_daemon
-    sync_services
-    sync_switches
-    start_statusbar
+    delegate_or_run_subreaper_adopt
 
     # 6) Spawn detached post-boot stability monitor (20s) to clear crash_count once healthy
     (
@@ -2791,6 +2961,39 @@ cmd_autostart_set() {
     echo "$out" | jq '. + {message:"开机自动激活与防变砖安全阀设置已保存"}'
 }
 
+delegate_or_run_subreaper_adopt() {
+    if is_under_subreaper; then
+        sync_services
+        sync_switches
+        start_statusbar
+        return 0
+    fi
+    if is_daemon_live; then
+        local was_locked="${APPSTORE_LOCK_HELD:-0}"
+        if [ "$was_locked" = "1" ]; then
+            exec 9>&- 2>/dev/null || true
+            export APPSTORE_LOCK_HELD=0
+        fi
+        local adopted=0 _at
+        for _at in 1 2; do
+            if curl -fsS --max-time 95 -X POST "http://127.0.0.1:49509/api/v2/internal/adopt-runtime?sync=1" >/dev/null 2>&1; then
+                adopted=1
+                break
+            fi
+            sleep 0.3
+        done
+        if [ "$was_locked" = "1" ]; then
+            acquire_state_lock
+        fi
+        if [ "$adopted" -eq 1 ]; then
+            return 0
+        fi
+    fi
+    sync_services
+    sync_switches
+    start_statusbar
+}
+
 cmd_enable() {
     escape_restricted_cgroup
     ensure_dirs
@@ -2834,9 +3037,7 @@ cmd_enable() {
     purge_stale_jobs_all
     install_popup_step "• 正在启动本地守护进程与顶栏服务..." "#94a3b8"
     start_daemon
-    sync_services
-    sync_switches
-    start_statusbar
+    delegate_or_run_subreaper_adopt
     echo "PlaidBox v${CUR_VER} enabled (Multi-Surface zero-patch RAM overlays + runit S3 survival + L1-L4 engine active)."
 }
 
@@ -2877,7 +3078,7 @@ cmd_ensure_services_fast() {
                 need_heal=1
                 break
             fi
-        done < <(jq -r 'to_entries[] | select(.value.permission_level == "L4" and .value.switch_enabled != false) | .key' "$INSTALLED_FILE" 2>/dev/null || true)
+        done < <(jq -r 'to_entries[] | select(.value.permission_level == "L4" and (.value.switch_enabled != false or .key == "tesla.toolbox" or .value.switch_meta.keep_service_on_switch_off == true)) | .key' "$INSTALLED_FILE" 2>/dev/null || true)
     fi
     if [ "$need_heal" -eq 1 ]; then
         cmd_adopt_runtime
@@ -2917,9 +3118,7 @@ cmd_sync() {
     snapshot_stock_once
     sync_webapps
     start_daemon
-    sync_services
-    sync_switches
-    start_statusbar
+    delegate_or_run_subreaper_adopt
     echo "PlaidBox overlays synchronized."
 }
 
@@ -2928,6 +3127,7 @@ cmd_disable() {
     mark_lifecycle_transition
     stop_statusbar
     stop_daemon
+    clear_stale_pair_fw_rules
     stop_all_services
     cleanup_legacy_native_mounts
     is_mounted /etc/sandbox.d/vars && umount -l /etc/sandbox.d/vars 2>/dev/null || true
@@ -5384,15 +5584,17 @@ cmd_bridge_dispatch() {
             if [ "$level" != "L3" ] && [ "$level" != "L4" ]; then
                 echo "$rec" | jq -e '(.permissions // []) | index("vehicle.dv_read") != null' >/dev/null || die_json 43 "需要 L3/L4 或 vehicle.dv_read 权限"
             fi
-            local result='{}'
+            local result='{}' dv_deadline
+            dv_deadline=$(( $(date +%s) + 20 ))
             while IFS= read -r k; do
                 [ -n "$k" ] || continue
                 [[ "$k" =~ ^[A-Za-z0-9_.:-]+$ ]] || continue
                 local val=""
-                if [ -x /usr/local/bin/get-local-dv ]; then
+                if [ -x /usr/local/bin/get-local-dv ] && [ "$(date +%s)" -lt "$dv_deadline" ]; then
                     for svc in VehicleService CenterDisplay Infotainment CarServer; do
+                        [ "$(date +%s)" -lt "$dv_deadline" ] || break
                         local raw
-                        raw="$(/usr/local/bin/get-local-dv "$svc" "$k" 2>/dev/null | head -n 1 || true)"
+                        raw="$(timeout 1 /usr/local/bin/get-local-dv "$svc" "$k" 2>/dev/null | head -n 1 || true)"
                         if [ -n "$raw" ] && [[ "$raw" != *"<invalid>"* ]]; then
                             val="$(echo "$raw" | sed -n "s/.*'\([^']*\)'.*/\1/p" | head -n 1 || true)"
                             [ -n "$val" ] || val="$raw"
@@ -5433,15 +5635,15 @@ cmd_bridge_dispatch() {
         exec)
             [ "$level" = "L4" ] || die_json 43 "需要 L4 满血 Root 权限才能执行宿主机命令"
             echo "$rec" | jq -e '(.permissions // []) | index("host.root_exec") != null' >/dev/null || die_json 43 "缺少 host.root_exec 权限"
-            local helper_args cmd out rc=0
+            local helper_args cmd out="" rc=0
             helper_args="$(jq -r '.helper_args // ""' "$req")"
             cmd="$(jq -r '.cmd // ""' "$req")"
             if [ -n "$helper_args" ] && [ -f "$WEBAPPS_DIR/$app_id/backend/helper.sh" ]; then
                 cp -f "$WEBAPPS_DIR/$app_id/backend/helper.sh" "$RUN_DIR/bin/helper-${app_id}.sh"
                 chmod 755 "$RUN_DIR/bin/helper-${app_id}.sh"
-                out="$(APPSTORE_LOCK_HELD=0 timeout 10 /bin/bash "$RUN_DIR/bin/helper-${app_id}.sh" "$helper_args" </dev/null 2>&1 6>&- 7>&- 8>&- 9>&-)" || rc=$?
+                run_pipe_cmd_bounded_timeout 12 out rc /bin/bash "$RUN_DIR/bin/helper-${app_id}.sh" "$helper_args"
             elif [ -n "$cmd" ]; then
-                out="$(APPSTORE_LOCK_HELD=0 timeout 10 /bin/bash -c "$cmd" </dev/null 2>&1 6>&- 7>&- 8>&- 9>&-)" || rc=$?
+                run_pipe_cmd_bounded_timeout 12 out rc /bin/bash -c "$cmd"
             else
                 die_json 1 "请提供 cmd 或 helper_args"
             fi
@@ -5616,6 +5818,7 @@ cmd_prepare_self_update() {
     rm -rf "$stage_dir" "$pkg_tmp"
 
     # Pre-flight self-test of new native C11 daemon BEFORE stopping current daemon
+    relax_xpin_if_writable
     cp -f "$new_rel/bin/appstore-daemon" "$RUN_DIR/bin/appstore-daemon.next" 2>/dev/null || true
     chmod 755 "$RUN_DIR/bin/appstore-daemon.next" 2>/dev/null || true
     local st_out="" st_ok=0
@@ -6146,7 +6349,7 @@ case "${1:-help}" in
     boot-enable)           cmd_boot_enable ;;
     confirm-boot-healthy)  cmd_confirm_boot_healthy ;;
     ensure-daemon)         ensure_dirs; start_daemon ;;
-    ensure-statusbar)      ensure_dirs; start_statusbar ;;
+    ensure-statusbar)      ensure_dirs fast; acquire_state_lock; [ -d "$RUN_DIR/merged-webapps/appstore.hub" ] && start_statusbar ;;
     adopt-runtime)         cmd_adopt_runtime ;;
     ensure-services-fast)  cmd_ensure_services_fast ;;
     on-s3-resume)          cmd_on_s3_resume "${2:-fast}" ;;

@@ -556,7 +556,7 @@
     <header class="topbar">
       <div class="top-left">
         <span class="top-title">PlaidBox 应用商店</span>
-        <span class="ver-chip mono" id="verChip">v2.9.8</span>
+        <span class="ver-chip mono" id="verChip">v2.9.9</span>
         <span class="status-pill"><span class="dot" id="daemonDot"></span><span id="daemonTxt">连接中...</span></span>
         <span class="status-pill mono" id="profilePill" onclick="switchTab('dev')" style="cursor:pointer;" title="点击进入兼容模拟台与硬件画像">探测车机画像...</span>
       </div>
@@ -921,7 +921,7 @@ function updateHeaderFromStatus(st) {
     state.status = st;
     if (st.vehicle_profile) state.vehicleProfile = st.vehicle_profile;
     if (st.autostart) state.autostart = st.autostart;
-    document.getElementById('verChip').textContent = 'v' + (st.version || '2.9.8');
+    document.getElementById('verChip').textContent = 'v' + (st.version || '2.9.9');
     document.getElementById('daemonDot').className = 'dot ok';
     document.getElementById('daemonTxt').textContent = ':49509 · ' + (st.active_mounts ? st.active_mounts.length : 0) + ' 挂载';
     if (typeof st.error_report_enabled === 'boolean') {
@@ -962,7 +962,7 @@ function updateHeaderFromStatus(st) {
     return true;
   }
   state._failStreak = (state._failStreak || 0) + 1;
-  const knownVer = (state.status && state.status.version) || '2.9.8';
+  const knownVer = (state.status && state.status.version) || '2.9.9';
   document.getElementById('verChip').textContent = 'v' + knownVer;
   if (state._failStreak === 2 && state.wasOnline && state.errorReportEnabled) {
     state._offlineIncidentQueued = true;
@@ -2417,7 +2417,7 @@ function renderPairCard(st) {
     qrEl.innerHTML = '<div style="color:#b45309;font-size:12px;line-height:1.55;padding:10px;text-align:center;">未检测到车机 Wi-Fi / 热点或组网 IP<br><span style="color:#64748b;font-size:11px;">（已自动过滤车内网关 192.168.90.x）</span><br>请将车机连接手机热点，二维码将自动出现</div>';
     if (chipsEl) chipsEl.innerHTML = '';
     urlEl.textContent = '';
-    cdEl.textContent = '端口 :49510 已就绪 · 等待车机连入 Wi-Fi / 热点（剩余 ' + st.expires_in + ' 秒）';
+    cdEl.textContent = '端口 :' + (st.port || 49510) + ' 已就绪 · 等待车机连入 Wi-Fi / 热点（剩余 ' + st.expires_in + ' 秒）';
     return;
   }
 
@@ -2445,7 +2445,7 @@ function renderPairCard(st) {
     }
   }
   urlEl.textContent = active.url || '';
-  const bip = st.bound_ip ? (' · 已锁定手机 IP ' + st.bound_ip) : ' · 等待首台手机扫码绑定';
+  const bip = st.bound_ip ? (' · 已锁定提交手机 IP ' + st.bound_ip) : (st.seen_ip ? (' · 已扫码预览 ' + st.seen_ip) : ' · 等待手机扫码');
   cdEl.textContent = '一次性令牌有效 · 剩余 ' + st.expires_in + ' 秒' + bip;
 }
 

@@ -44,7 +44,7 @@
 #include <unistd.h>
 
 #ifndef APPSTORE_VERSION
-#define APPSTORE_VERSION "2.9.8"
+#define APPSTORE_VERSION "2.9.9"
 #endif
 
 #define LIFECYCLE_TRANSITION_FILE "/run/appstore/lifecycle.transition"
@@ -68,8 +68,14 @@ static volatile sig_atomic_t g_running = 1;
 static pthread_mutex_t g_worker_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_active_workers = 0;
 
+/* Lock order: g_pair_op_mu (worker-only, never acquired by main loop) -> g_pair_mu */
+static pthread_mutex_t g_pair_op_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_pair_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_pair_cv = PTHREAD_COND_INITIALIZER;
 static int g_pair_fd = -1;
+static int g_pair_want_close = 0;
+static int g_pair_wake_pipe[2] = { -1, -1 };
+static int g_pair_port = APPSTORE_PAIR_PORT;
 static char g_pair_token[40] = {0};
 static time_t g_pair_expiry = 0;
 static char g_pair_url[256] = {0};
@@ -77,6 +83,8 @@ static char g_pair_lan_ip[64] = {0};
 static char g_pair_cands_json[2048] = "[]";
 static int g_pair_no_lan = 0;
 static char g_pair_bound_ip[64] = {0};
+static char g_pair_last_get_ip[64] = {0};
+static volatile sig_atomic_t g_adopt_sync_seen = 0;
 
 static volatile sig_atomic_t g_sup_running = 1;
 static volatile pid_t g_sup_child_pid = -1;
@@ -147,15 +155,21 @@ static void mark_lifecycle_transition(void) {
 }
 
 static void handle_sig(int s) {
+    int saved_errno = errno;
     (void)s;
+    mark_lifecycle_transition();
     g_running = 0;
+    errno = saved_errno;
 }
 
 static void handle_sup_sig(int s) {
+    int saved_errno = errno;
     (void)s;
+    mark_lifecycle_transition();
     g_sup_running = 0;
     pid_t cp = g_sup_child_pid;
     if (cp > 1) kill(cp, SIGTERM);
+    errno = saved_errno;
 }
 
 /* Sync release shell scripts into /opt/games/usr/appstore/bin on startup
@@ -1006,9 +1020,10 @@ static void get_pair_upload_path(char *buf, size_t cap) {
     }
 }
 
-static void set_pair_firewall(int enable) {
+static void set_pair_firewall(int enable, int port) {
+    if (port <= 0) port = APPSTORE_PAIR_PORT;
     char port_s[16];
-    snprintf(port_s, sizeof(port_s), "%d", APPSTORE_PAIR_PORT);
+    snprintf(port_s, sizeof(port_s), "%d", port);
     if (enable) {
         char *chk[] = { "iptables", "-w", "2", "-C", "INPUT", "-p", "tcp", "--dport", port_s, "-j", "ACCEPT", NULL };
         if (run_iptables_cmd(chk) != 0) {
@@ -1029,8 +1044,9 @@ static void refresh_pair_urls_locked(void) {
     snprintf(g_pair_cands_json, sizeof(g_pair_cands_json), "[]");
     g_pair_no_lan = 1;
 
+    int cur_port = g_pair_port > 0 ? g_pair_port : APPSTORE_PAIR_PORT;
     char port_s[16];
-    snprintf(port_s, sizeof(port_s), "%d", APPSTORE_PAIR_PORT);
+    snprintf(port_s, sizeof(port_s), "%d", cur_port);
     char out[4096] = {0};
     char *argv[] = { "bash", CTL_SCRIPT, "pair-urls-json", port_s, g_pair_token, NULL };
     if (run_ctl_timeout(argv, out, sizeof(out), 8000) == 0 && out[0] == '{') {
@@ -1064,30 +1080,64 @@ static void refresh_pair_urls_locked(void) {
     }
     if (!g_pair_no_lan && g_pair_url[0] == '\0' && g_pair_lan_ip[0] != '\0') {
         snprintf(g_pair_url, sizeof(g_pair_url), "http://%s:%d/pair?t=%s",
-                 g_pair_lan_ip, APPSTORE_PAIR_PORT, g_pair_token);
+                 g_pair_lan_ip, cur_port, g_pair_token);
     }
 }
 
-static void close_pair_session(void) {
+static void wake_pair_main_loop(void) {
+    if (g_pair_wake_pipe[1] >= 0) {
+        char b = 1;
+        ssize_t _w = write(g_pair_wake_pipe[1], &b, 1);
+        (void)_w;
+    }
+}
+
+/* Must be called with g_pair_mu held.
+ * If called from a worker thread (from_main == 0) while g_pair_fd is open,
+ * hand off close(g_pair_fd) synchronously to the main poll() thread so the FD
+ * is NEVER closed while poll() holds it (eliminates FD reuse races). */
+static void close_pair_session_locked(int from_main) {
     int was_open = (g_pair_fd >= 0);
+    int prev_port = g_pair_port > 0 ? g_pair_port : APPSTORE_PAIR_PORT;
     if (g_pair_fd >= 0) {
-        close(g_pair_fd);
-        g_pair_fd = -1;
+        if (from_main || g_pair_wake_pipe[1] < 0 || !g_running) {
+            close(g_pair_fd);
+            g_pair_fd = -1;
+            g_pair_want_close = 0;
+            pthread_cond_broadcast(&g_pair_cv);
+        } else {
+            int target_fd = g_pair_fd;
+            g_pair_want_close = 1;
+            wake_pair_main_loop();
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += 2;
+            while (g_pair_fd == target_fd && g_pair_want_close && g_running) {
+                if (pthread_cond_timedwait(&g_pair_cv, &g_pair_mu, &ts) == ETIMEDOUT) break;
+            }
+            if (g_pair_fd == target_fd) {
+                close(g_pair_fd);
+                g_pair_fd = -1;
+            }
+            g_pair_want_close = 0;
+        }
     }
     if (was_open) {
-        set_pair_firewall(0);
+        set_pair_firewall(0, prev_port);
     }
+    g_pair_port = APPSTORE_PAIR_PORT;
     memset(g_pair_token, 0, sizeof(g_pair_token));
     memset(g_pair_url, 0, sizeof(g_pair_url));
     memset(g_pair_lan_ip, 0, sizeof(g_pair_lan_ip));
     snprintf(g_pair_cands_json, sizeof(g_pair_cands_json), "[]");
     g_pair_no_lan = 0;
     memset(g_pair_bound_ip, 0, sizeof(g_pair_bound_ip));
+    memset(g_pair_last_get_ip, 0, sizeof(g_pair_last_get_ip));
     g_pair_expiry = 0;
 }
 
 static int start_pair_session(char *resp_out, size_t rcap) {
-    close_pair_session();
+    close_pair_session_locked(0);
 
     unsigned char rnd[16];
     int ufd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
@@ -1104,23 +1154,38 @@ static int start_pair_session(char *resp_out, size_t rcap) {
     }
     g_pair_token[32] = '\0';
 
-    g_pair_fd = create_listener(INADDR_ANY, APPSTORE_PAIR_PORT);
-    if (g_pair_fd < 0) {
-        close_pair_session();
-        snprintf(resp_out, rcap, "{\"ok\":false,\"message\":\"failed to bind pairing port 49510\"}");
+    int bound_port = -1;
+    int last_err = 0;
+    for (int p = APPSTORE_PAIR_PORT; p < APPSTORE_PAIR_PORT + 10; p++) {
+        int fd = create_listener(INADDR_ANY, (uint16_t)p);
+        if (fd >= 0) {
+            g_pair_fd = fd;
+            bound_port = p;
+            break;
+        }
+        last_err = errno;
+    }
+    if (g_pair_fd < 0 || bound_port < 0) {
+        fprintf(stderr, "[appstore-daemon] failed to bind pairing port range %d-%d: %s\n",
+                APPSTORE_PAIR_PORT, APPSTORE_PAIR_PORT + 9, strerror(last_err));
+        fflush(stderr);
+        close_pair_session_locked(0);
+        snprintf(resp_out, rcap, "{\"ok\":false,\"message\":\"failed to bind pairing port 49510-49519\"}");
         return -1;
     }
-    set_pair_firewall(1);
+    g_pair_port = bound_port;
+    set_pair_firewall(1, g_pair_port);
     g_pair_expiry = time(NULL) + 120;
 
     refresh_pair_urls_locked();
+    wake_pair_main_loop();
 
     snprintf(resp_out, rcap,
              "{\"ok\":true,\"active\":true,\"port\":%d,\"lan_ip\":\"%s\",\"no_lan\":%s,\"token\":\"%s\",\"url\":\"%s\",\"candidates\":%s,\"expires_in\":120}",
-             APPSTORE_PAIR_PORT, g_pair_lan_ip, g_pair_no_lan ? "true" : "false",
+             g_pair_port, g_pair_lan_ip, g_pair_no_lan ? "true" : "false",
              g_pair_token, g_pair_url, g_pair_cands_json);
     fprintf(stderr, "[appstore-daemon] LAN-Drop pairing opened on :%d for 120s (ip=%s no_lan=%d)\n",
-            APPSTORE_PAIR_PORT, g_pair_lan_ip[0] ? g_pair_lan_ip : "none", g_pair_no_lan);
+            g_pair_port, g_pair_lan_ip[0] ? g_pair_lan_ip : "none", g_pair_no_lan);
     fflush(stderr);
     return 0;
 }
@@ -1234,28 +1299,30 @@ static void handle_pair_client(int cfd) {
         return;
     }
 
-    /* Layer 1: Pin pairing session to first scanning phone IP */
+    /* Layer 1: Pin pairing session IP on state-mutating POST (allows WeChat/Camera preview GET -> Safari/dual-route POST with valid 128-bit token) */
     char peer_ip[64] = "unknown";
     struct sockaddr_in peer_sa;
     socklen_t peer_len = sizeof(peer_sa);
     if (getpeername(cfd, (struct sockaddr *)&peer_sa, &peer_len) == 0) {
         inet_ntop(AF_INET, &peer_sa.sin_addr, peer_ip, sizeof(peer_ip));
     }
-    if (g_pair_bound_ip[0] == '\0') {
-        snprintf(g_pair_bound_ip, sizeof(g_pair_bound_ip), "%s", peer_ip);
-        fprintf(stderr, "[appstore-daemon] LAN-Drop bound to peer IP %s\n", g_pair_bound_ip);
-        fflush(stderr);
-    } else if (strcmp(g_pair_bound_ip, peer_ip) != 0) {
+    if (g_pair_bound_ip[0] != '\0' && strcmp(g_pair_bound_ip, peer_ip) != 0) {
         fprintf(stderr, "[appstore-daemon] LAN-Drop IP hijack blocked: got %s, bound %s\n", peer_ip, g_pair_bound_ip);
         fflush(stderr);
         send_http(cfd, 403, "Forbidden", "application/json",
-                  "{\"ok\":false,\"message\":\"LAN 防劫持拦截：本次配对已锁定首发手机 IP，拒绝其他局域网设备抢占\"}");
+                  "{\"ok\":false,\"message\":\"LAN 防劫持拦截：本次配对已锁定首发提交手机 IP，拒绝其他局域网设备抢占\"}");
         close(cfd);
         return;
     }
 
     if (strcmp(method, "GET") == 0 && strncmp(path, "/pair", 5) == 0) {
+        snprintf(g_pair_last_get_ip, sizeof(g_pair_last_get_ip), "%s", peer_ip);
         send_http(cfd, 200, "OK", "text/html; charset=utf-8", PAIR_MOBILE_HTML);
+        close(cfd);
+        return;
+    }
+    if (strcmp(method, "HEAD") == 0 && strncmp(path, "/pair", 5) == 0) {
+        send_http(cfd, 204, "No Content", "text/plain", "");
         close(cfd);
         return;
     }
@@ -1265,6 +1332,20 @@ static void handle_pair_client(int cfd) {
         send_http(cfd, 400, "Bad Request", "application/json", "{\"ok\":false,\"message\":\"incomplete headers\"}");
         close(cfd);
         return;
+    }
+
+    int is_submit_source = (strcmp(method, "POST") == 0 && strncmp(path, "/pair/submit-source", 19) == 0);
+    int is_upload_pkg = (strcmp(method, "POST") == 0 && strncmp(path, "/pair/upload-pkg", 16) == 0);
+    if (!is_submit_source && !is_upload_pkg) {
+        send_http(cfd, 404, "Not Found", "application/json", "{\"ok\":false,\"message\":\"unknown pair route\"}");
+        close(cfd);
+        return;
+    }
+
+    if (g_pair_bound_ip[0] == '\0') {
+        snprintf(g_pair_bound_ip, sizeof(g_pair_bound_ip), "%s", peer_ip);
+        fprintf(stderr, "[appstore-daemon] LAN-Drop bound to peer IP %s\n", g_pair_bound_ip);
+        fflush(stderr);
     }
 
     /* Single-shot lock: refuse overwrite if a pending transfer awaits driver confirmation */
@@ -1471,31 +1552,49 @@ static void handle_api_client(int cfd) {
                  APPSTORE_VERSION, (int)getpid(), wk);
         send_http(cfd, 200, "OK", "application/json", resp);
     } else if (strcmp(method, "POST") == 0 && strcmp(route, "/api/v2/internal/adopt-runtime") == 0) {
-        spawn_detached_ctl("adopt-runtime", NULL, 50000);
-        send_http(cfd, 200, "OK", "application/json", "{\"ok\":true,\"adopted\":true}");
+        char sync_q[16] = {0};
+        if (extract_query_param(path, "sync", sync_q, sizeof(sync_q)) && strcmp(sync_q, "1") == 0) {
+            g_adopt_sync_seen = 1;
+            char *argv[] = { "bash", CTL_SCRIPT, "adopt-runtime", NULL };
+            int rc = run_ctl_timeout(argv, out, MAX_OUT_BYTES, CTL_TIMEOUT_LONG_MS);
+            if (rc == 0) {
+                send_http(cfd, 200, "OK", "application/json", "{\"ok\":true,\"adopted\":true,\"sync\":true}");
+            } else {
+                send_ctl_json_resp(cfd, rc, out);
+            }
+        } else {
+            spawn_detached_ctl("adopt-runtime", NULL, 50000);
+            send_http(cfd, 200, "OK", "application/json", "{\"ok\":true,\"adopted\":true}");
+        }
     } else if (strcmp(method, "POST") == 0 && strcmp(route, "/api/v2/pair/start") == 0) {
         char resp[3072];
+        pthread_mutex_lock(&g_pair_op_mu);
         pthread_mutex_lock(&g_pair_mu);
         int rc = start_pair_session(resp, sizeof(resp));
         pthread_mutex_unlock(&g_pair_mu);
+        pthread_mutex_unlock(&g_pair_op_mu);
         send_http(cfd, rc == 0 ? 200 : 500, rc == 0 ? "OK" : "Internal Server Error", "application/json", resp);
     } else if (strcmp(method, "POST") == 0 && strcmp(route, "/api/v2/pair/stop") == 0) {
+        pthread_mutex_lock(&g_pair_op_mu);
         pthread_mutex_lock(&g_pair_mu);
-        close_pair_session();
+        close_pair_session_locked(0);
         pthread_mutex_unlock(&g_pair_mu);
+        pthread_mutex_unlock(&g_pair_op_mu);
         send_http(cfd, 200, "OK", "application/json", "{\"ok\":true,\"active\":false}");
     } else if (strcmp(method, "GET") == 0 && strcmp(route, "/api/v2/pair/status") == 0) {
         time_t now = time(NULL);
         pthread_mutex_lock(&g_pair_mu);
-        int active = (g_pair_fd >= 0 && now < g_pair_expiry) ? 1 : 0;
+        int active = (g_pair_fd >= 0 && !g_pair_want_close && now < g_pair_expiry) ? 1 : 0;
         if (active && g_pair_no_lan) {
             refresh_pair_urls_locked();
         }
         long rem = active ? (long)(g_pair_expiry - now) : 0;
+        int port_cp = active ? g_pair_port : APPSTORE_PAIR_PORT;
         int no_lan_cp = active ? g_pair_no_lan : 0;
-        char url_cp[256], ip_cp[64], lan_cp[64], cands_cp[2048];
+        char url_cp[256], ip_cp[64], seen_cp[64], lan_cp[64], cands_cp[2048];
         snprintf(url_cp, sizeof(url_cp), "%s", active ? g_pair_url : "");
         snprintf(ip_cp, sizeof(ip_cp), "%s", active ? g_pair_bound_ip : "");
+        snprintf(seen_cp, sizeof(seen_cp), "%s", active ? g_pair_last_get_ip : "");
         snprintf(lan_cp, sizeof(lan_cp), "%s", active ? g_pair_lan_ip : "");
         snprintf(cands_cp, sizeof(cands_cp), "%s", active ? g_pair_cands_json : "[]");
         pthread_mutex_unlock(&g_pair_mu);
@@ -1509,9 +1608,9 @@ static void handle_api_client(int cfd) {
         }
         char resp[7168];
         snprintf(resp, sizeof(resp),
-                 "{\"ok\":true,\"active\":%s,\"expires_in\":%ld,\"lan_ip\":\"%s\",\"no_lan\":%s,\"url\":\"%s\",\"candidates\":%s,\"bound_ip\":\"%s\",\"pending\":%s}",
-                 active ? "true" : "false", rem, lan_cp, no_lan_cp ? "true" : "false",
-                 url_cp, cands_cp, ip_cp, pend);
+                 "{\"ok\":true,\"active\":%s,\"port\":%d,\"expires_in\":%ld,\"lan_ip\":\"%s\",\"no_lan\":%s,\"url\":\"%s\",\"candidates\":%s,\"bound_ip\":\"%s\",\"seen_ip\":\"%s\",\"pending\":%s}",
+                 active ? "true" : "false", port_cp, rem, lan_cp, no_lan_cp ? "true" : "false",
+                 url_cp, cands_cp, ip_cp, seen_cp, pend);
         send_http(cfd, 200, "OK", "application/json", resp);
     } else if (strcmp(method, "POST") == 0 && strcmp(route, "/api/v2/pair/confirm") == 0) {
         char reqfile[64] = {0};
@@ -1520,9 +1619,11 @@ static void handle_api_client(int cfd) {
             int rc = run_ctl_timeout(argv, out, MAX_OUT_BYTES, CTL_TIMEOUT_LONG_MS);
             unlink(reqfile);
             if (rc == 0 && strstr(body, "\"reject\"") == NULL) {
+                pthread_mutex_lock(&g_pair_op_mu);
                 pthread_mutex_lock(&g_pair_mu);
-                close_pair_session();
+                close_pair_session_locked(0);
                 pthread_mutex_unlock(&g_pair_mu);
+                pthread_mutex_unlock(&g_pair_op_mu);
             }
             send_ctl_json_resp(cfd, rc, out);
         } else {
@@ -1692,12 +1793,12 @@ static void handle_api_client(int cfd) {
 }
 
 static int is_planned_lifecycle_transition_ms(uint64_t now_ms_val, uint64_t boot_ms, uint64_t s3_grace_until_ms) {
-    if (now_ms_val >= boot_ms && (now_ms_val - boot_ms) < 15000ULL) return 1;
+    if (now_ms_val >= boot_ms && (now_ms_val - boot_ms) < 25000ULL) return 1;
     if (s3_grace_until_ms > 0 && now_ms_val < s3_grace_until_ms) return 1;
     struct stat st;
     time_t wall_now = time(NULL);
     if (stat(LIFECYCLE_TRANSITION_FILE, &st) == 0) {
-        if (wall_now + 2 >= st.st_mtime && (wall_now - st.st_mtime) < 20) return 1;
+        if (wall_now + 2 >= st.st_mtime && (wall_now - st.st_mtime) < 45) return 1;
     }
     return 0;
 }
@@ -1817,17 +1918,24 @@ int main(int argc, char **argv) {
     }
     refresh_all_netns_watchers(watchers);
 
+    if (pipe2(g_pair_wake_pipe, O_NONBLOCK | O_CLOEXEC) != 0) {
+        g_pair_wake_pipe[0] = -1;
+        g_pair_wake_pipe[1] = -1;
+    }
+
     fprintf(stderr, "[appstore-daemon v%s] listening on host 127.0.0.1:%d (dynamically watching /var/run/netns/chromium*)\n",
             APPSTORE_VERSION, APPSTORE_PORT);
     fflush(stderr);
 
-    /* Ensure runit persistence, mounts, statusbar & L4 companion services are adopted under subreaper */
+    /* Ensure runit persistence, mounts, statusbar & L4 companion services are adopted under subreaper
+     * (deferred 700ms so an immediate external /api/v2/internal/adopt-runtime?sync=1 coalesces cleanly). */
+    uint64_t boot_ms = monotonic_ms();
+    uint64_t startup_adopt_ms = 0;
     if (access("/run/appstore/merged-webapps/appstore.hub", F_OK) == 0 ||
         access("/opt/games/usr/appstore/state/installed.json", F_OK) == 0) {
-        spawn_detached_ctl("adopt-runtime", NULL, 150000);
+        startup_adopt_ms = boot_ms + 700ULL;
     }
 
-    uint64_t boot_ms = monotonic_ms();
     uint64_t last_wd_ms = boot_ms, last_svc_wd_ms = boot_ms, sb_next_retry_ms = 0, last_ns_scan_ms = boot_ms;
     uint64_t s3_grace_until_ms = 0;
     int sb_streak = 0, sb_reported = 0;
@@ -1848,7 +1956,7 @@ int main(int argc, char **argv) {
             prev_s3_delta_ms = cur_s3_delta_ms;
             sb_streak = 0;
             sb_next_retry_ms = 0;
-            s3_grace_until_ms = now_ms_val + 25000ULL;
+            s3_grace_until_ms = now_ms_val + 45000ULL;
             last_wd_ms = now_ms_val;
             refresh_all_netns_watchers(watchers);
             s3_wave1_ms = now_ms_val + 1000ULL;
@@ -1874,15 +1982,28 @@ int main(int argc, char **argv) {
             spawn_detached_ctl("on-s3-resume", "modem", 0);
         }
 
+        if (startup_adopt_ms && now_ms_val >= startup_adopt_ms) {
+            startup_adopt_ms = 0;
+            if (!g_adopt_sync_seen) {
+                spawn_detached_ctl("adopt-runtime", NULL, 0);
+            }
+        }
+
         if (now_ms_val - last_ns_scan_ms >= 1000ULL) {
             last_ns_scan_ms = now_ms_val;
             refresh_all_netns_watchers(watchers);
         }
         pthread_mutex_lock(&g_pair_mu);
+        if (g_pair_want_close && g_pair_fd >= 0) {
+            close(g_pair_fd);
+            g_pair_fd = -1;
+            g_pair_want_close = 0;
+            pthread_cond_broadcast(&g_pair_cv);
+        }
         if (g_pair_fd >= 0 && wall_now >= g_pair_expiry) {
-            fprintf(stderr, "[appstore-daemon] LAN-Drop pairing expired; closing :%d\n", APPSTORE_PAIR_PORT);
+            fprintf(stderr, "[appstore-daemon] LAN-Drop pairing expired; closing :%d\n", g_pair_port);
             fflush(stderr);
-            close_pair_session();
+            close_pair_session_locked(1);
         }
         int cur_pair_fd = g_pair_fd;
         pthread_mutex_unlock(&g_pair_mu);
@@ -1931,14 +2052,21 @@ int main(int argc, char **argv) {
             }
         }
 
-        struct pollfd pfds[2 + MAX_NETNS_WATCHERS];
-        int kinds[2 + MAX_NETNS_WATCHERS]; /* 0 = api, 1 = pair */
+        struct pollfd pfds[3 + MAX_NETNS_WATCHERS];
+        int kinds[3 + MAX_NETNS_WATCHERS]; /* 0 = api, 1 = pair, 2 = wake */
         int nfds = 0;
 
         pfds[nfds].fd = host_fd;
         pfds[nfds].events = POLLIN;
         pfds[nfds].revents = 0;
         kinds[nfds++] = 0;
+
+        if (g_pair_wake_pipe[0] >= 0) {
+            pfds[nfds].fd = g_pair_wake_pipe[0];
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            kinds[nfds++] = 2;
+        }
 
         for (int i = 0; i < MAX_NETNS_WATCHERS; i++) {
             if (watchers[i].fd >= 0) {
@@ -1958,18 +2086,39 @@ int main(int argc, char **argv) {
         int pr = poll(pfds, (nfds_t)nfds, 400);
         if (pr > 0) {
             for (int i = 0; i < nfds; i++) {
-                if (pfds[i].revents & POLLIN) {
+                if (!(pfds[i].revents & POLLIN)) continue;
+                if (kinds[i] == 2) {
+                    char drain[64];
+                    while (read(g_pair_wake_pipe[0], drain, sizeof(drain)) > 0) {}
+                    continue;
+                }
+                if (kinds[i] == 1) {
                     for (;;) {
-                        int cfd = accept4(pfds[i].fd, NULL, NULL, SOCK_CLOEXEC);
-                        if (cfd < 0) break;
-                        if (kinds[i] == 1) {
-                            pthread_mutex_lock(&g_pair_mu);
-                            handle_pair_client(cfd);
+                        pthread_mutex_lock(&g_pair_mu);
+                        if (g_pair_want_close || g_pair_fd != cur_pair_fd || g_pair_fd < 0) {
+                            if (g_pair_want_close && g_pair_fd >= 0) {
+                                close(g_pair_fd);
+                                g_pair_fd = -1;
+                                g_pair_want_close = 0;
+                                pthread_cond_broadcast(&g_pair_cv);
+                            }
                             pthread_mutex_unlock(&g_pair_mu);
-                        } else {
-                            dispatch_api_client(cfd);
+                            break;
                         }
+                        int cfd = accept4(g_pair_fd, NULL, NULL, SOCK_CLOEXEC);
+                        if (cfd < 0) {
+                            pthread_mutex_unlock(&g_pair_mu);
+                            break;
+                        }
+                        handle_pair_client(cfd);
+                        pthread_mutex_unlock(&g_pair_mu);
                     }
+                    continue;
+                }
+                for (;;) {
+                    int cfd = accept4(pfds[i].fd, NULL, NULL, SOCK_CLOEXEC);
+                    if (cfd < 0) break;
+                    dispatch_api_client(cfd);
                 }
             }
         }
@@ -1978,7 +2127,11 @@ int main(int argc, char **argv) {
     if (!g_running) {
         mark_lifecycle_transition();
     }
-    close_pair_session();
+    pthread_mutex_lock(&g_pair_mu);
+    close_pair_session_locked(1);
+    pthread_mutex_unlock(&g_pair_mu);
+    if (g_pair_wake_pipe[0] >= 0) close(g_pair_wake_pipe[0]);
+    if (g_pair_wake_pipe[1] >= 0) close(g_pair_wake_pipe[1]);
     for (int i = 0; i < MAX_NETNS_WATCHERS; i++) {
         if (watchers[i].fd >= 0) close(watchers[i].fd);
     }

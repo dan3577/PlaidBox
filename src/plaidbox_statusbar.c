@@ -38,7 +38,7 @@
 #include <unistd.h>
 
 #ifndef APPSTORE_VERSION
-#define APPSTORE_VERSION "2.9.8"
+#define APPSTORE_VERSION "2.9.9"
 #endif
 
 #define LIFECYCLE_TRANSITION_FILE "/run/appstore/lifecycle.transition"
@@ -209,7 +209,18 @@ typedef struct {
 static volatile sig_atomic_t g_running = 1;
 static int g_xerr_seen = 0;
 
-static void handle_sig(int s) { (void)s; g_running = 0; }
+static void mark_lifecycle_transition(void) {
+    int fd = open(LIFECYCLE_TRANSITION_FILE, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd >= 0) close(fd);
+}
+
+static void handle_sig(int s) {
+    int saved_errno = errno;
+    (void)s;
+    mark_lifecycle_transition();
+    g_running = 0;
+    errno = saved_errno;
+}
 static int x_err_handler(Display *d, XErrorEvent *ev) { (void)d; (void)ev; g_xerr_seen = 1; return 0; }
 
 static uint64_t now_ms(void) {
@@ -1008,16 +1019,28 @@ typedef struct {
 } PlacementResult;
 
 static void scan_topbar_and_place(Display *dpy, Window root, Window pill_win, Window pop_win,
-                                  QtCarSource *qs,
+                                  QtCarSource *qs, int scr_w,
                                   const StatusItem *items, int item_cnt,
                                   int switch_cnt, int active_sw, int show_cc_fallback,
                                   int cur_x, int cur_w, int pill_mapped,
                                   PlacementResult *res) {
     memset(res, 0, sizeof(*res));
     res->visible = 1;
-    res->x = PILL_DEFAULT_X;
     res->avg_bg = make_rgb(223, 224, 223);
     res->w = compute_strip_width(items, item_cnt, switch_cnt, active_sw, show_cc_fallback, "");
+    res->x = PILL_DEFAULT_X;
+    if (scr_w > 0 && res->x + res->w > scr_w - 16) {
+        int fx = scr_w - 16 - res->w;
+        res->x = fx > 16 ? fx : 16;
+    }
+
+    int scan_x0 = (scr_w >= 1600) ? SCAN_X0 : (scr_w * 38 / 100);
+    if (scan_x0 < 200) scan_x0 = 200;
+    int scan_x1 = (scr_w > 0) ? (scr_w - 140) : SCAN_X1;
+    if (scan_x1 > SCAN_X1) scan_x1 = SCAN_X1;
+    if (scr_w > 16 && scan_x1 > scr_w - 8) scan_x1 = scr_w - 8;
+    int scan_w = scan_x1 - scan_x0;
+    if (scan_w < 120 || scan_w > SCAN_W) return;
 
     XImage *strip = NULL;
     int from_qtcar = 0;
@@ -1046,7 +1069,7 @@ static void scan_topbar_and_place(Display *dpy, Window root, Window pill_win, Wi
     if (qs->qtcar_pix != None) {
         XSync(dpy, False);
         g_xerr_seen = 0;
-        strip = XGetImage(dpy, qs->qtcar_pix, SCAN_X0, SCAN_Y0, SCAN_W, SCAN_H, AllPlanes, ZPixmap);
+        strip = XGetImage(dpy, qs->qtcar_pix, scan_x0, SCAN_Y0, (unsigned int)scan_w, SCAN_H, AllPlanes, ZPixmap);
         if (!strip || g_xerr_seen) {
             if (strip) { XDestroyImage(strip); strip = NULL; }
             qtcar_release(dpy, qs);
@@ -1058,7 +1081,7 @@ static void scan_topbar_and_place(Display *dpy, Window root, Window pill_win, Wi
     if (!strip) {
         XSync(dpy, False);
         g_xerr_seen = 0;
-        strip = XGetImage(dpy, root, SCAN_X0, SCAN_Y0, SCAN_W, SCAN_H, AllPlanes, ZPixmap);
+        strip = XGetImage(dpy, root, scan_x0, SCAN_Y0, (unsigned int)scan_w, SCAN_H, AllPlanes, ZPixmap);
         if (!strip || g_xerr_seen) {
             if (strip) XDestroyImage(strip);
             g_xerr_seen = 0;
@@ -1071,8 +1094,8 @@ static void scan_topbar_and_place(Display *dpy, Window root, Window pill_win, Wi
     memset(raw_busy, 0, sizeof(raw_busy));
     memset(busy, 0, sizeof(busy));
 
-    for (int dx = 0; dx < SCAN_W; dx++) {
-        int gx = SCAN_X0 + dx;
+    for (int dx = 0; dx < scan_w; dx++) {
+        int gx = scan_x0 + dx;
         if (!from_qtcar && pill_mapped && gx >= cur_x - 2 && gx <= cur_x + cur_w + 2) continue;
         unsigned long p_top = XGetPixel(strip, dx, 1);
         unsigned long p_bot = XGetPixel(strip, dx, SCAN_H - 2);
@@ -1094,38 +1117,40 @@ static void scan_topbar_and_place(Display *dpy, Window root, Window pill_win, Wi
     int sim_x0 = 0, sim_x1 = 0;
     if (load_sim_obstacle(&sim_x0, &sim_x1)) {
         for (int gx = sim_x0; gx <= sim_x1; gx++) {
-            int dx = gx - SCAN_X0;
-            if (dx >= 0 && dx < SCAN_W) raw_busy[dx] = 1;
+            int dx = gx - scan_x0;
+            if (dx >= 0 && dx < scan_w) raw_busy[dx] = 1;
         }
     }
 
-    for (int dx = 0; dx < SCAN_W; dx++) {
+    for (int dx = 0; dx < scan_w; dx++) {
         if (!raw_busy[dx]) continue;
         int a = dx - SAFE_MARGIN; if (a < 0) a = 0;
-        int b = dx + SAFE_MARGIN; if (b >= SCAN_W) b = SCAN_W - 1;
+        int b = dx + SAFE_MARGIN; if (b >= scan_w) b = scan_w - 1;
         for (int k = a; k <= b; k++) busy[k] = 1;
     }
 
     const char *modes[3] = { "", "compact", "dot_only" };
     int anchor_right = (item_cnt > 0 && strcmp(items[0].anchor, "auto_right") == 0);
+    int pref_left_hi = (scr_w >= 1600) ? 920 : (scr_w * 48 / 100);
+    int pref_left_lo = (scr_w >= 1600) ? 860 : (scr_w * 45 / 100);
     int placed = 0;
 
     for (int fi = 0; fi < 3 && !placed; fi++) {
         int need_w = compute_strip_width(items, item_cnt, switch_cnt, active_sw, show_cc_fallback, modes[fi]);
         int best_x = -1;
         int i = 0;
-        while (i < SCAN_W) {
-            while (i < SCAN_W && busy[i]) i++;
+        while (i < scan_w) {
+            while (i < scan_w && busy[i]) i++;
             int s = i;
-            while (i < SCAN_W && !busy[i]) i++;
+            while (i < scan_w && !busy[i]) i++;
             int e = i;
             int gw = e - s;
-            int gx_s = SCAN_X0 + s;
-            int gx_e = SCAN_X0 + e;
+            int gx_s = scan_x0 + s;
+            int gx_e = scan_x0 + e;
             if (gw >= need_w) {
                 if (!anchor_right) {
-                    if (gx_s >= 920) { best_x = gx_s; break; }
-                    else if (best_x < 0 && gx_e - need_w >= 860) best_x = gx_s;
+                    if (gx_s >= pref_left_hi) { best_x = gx_s; break; }
+                    else if (best_x < 0 && gx_e - need_w >= pref_left_lo) best_x = gx_s;
                 } else {
                     best_x = gx_e - need_w;
                 }
@@ -1148,10 +1173,10 @@ static void scan_topbar_and_place(Display *dpy, Window root, Window pill_win, Wi
 
     long sr = 0, sg = 0, sb = 0, scnt = 0;
     int uy_off = PILL_Y - SCAN_Y0;
-    if (from_qtcar && res->x >= SCAN_X0 && res->x + res->w <= SCAN_X1 && uy_off >= 0 && uy_off + PILL_H <= SCAN_H) {
+    if (from_qtcar && res->x >= scan_x0 && res->x + res->w <= scan_x1 && uy_off >= 0 && uy_off + PILL_H <= SCAN_H) {
         for (int y = 0; y < PILL_H; y++) {
             for (int x = 0; x < res->w; x++) {
-                unsigned long px = XGetPixel(strip, (res->x - SCAN_X0) + x, uy_off + y);
+                unsigned long px = XGetPixel(strip, (res->x - scan_x0) + x, uy_off + y);
                 int r = (int)((px >> 16) & 0xFF), g = (int)((px >> 8) & 0xFF), b = (int)(px & 0xFF);
                 res->underlay[y * res->w + x] = make_rgb(r, g, b);
                 if (y == 1 || y == PILL_H - 2) { sr += r; sg += g; sb += b; scnt++; }
@@ -1159,7 +1184,7 @@ static void scan_topbar_and_place(Display *dpy, Window root, Window pill_win, Wi
         }
         res->has_underlay = 1;
     } else {
-        int sx = res->x - SCAN_X0 - 6; if (sx < 0) sx = 0; if (sx >= SCAN_W) sx = SCAN_W - 1;
+        int sx = res->x - scan_x0 - 6; if (sx < 0) sx = 0; if (sx >= scan_w) sx = scan_w - 1;
         for (int y = 2; y < SCAN_H - 2; y += 4) {
             unsigned long px = XGetPixel(strip, sx, y);
             sr += (px >> 16) & 0xFF; sg += (px >> 8) & 0xFF; sb += px & 0xFF; scnt++;
@@ -1609,11 +1634,6 @@ static int touch_poll_tap(TouchReader *tr, int scr_w, int scr_h, int *out_x, int
     return got_tap;
 }
 
-static void mark_lifecycle_transition(void) {
-    int fd = open(LIFECYCLE_TRANSITION_FILE, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd >= 0) close(fd);
-}
-
 static int x_io_err_handler(Display *dpy) {
     (void)dpy;
     mark_lifecycle_transition();
@@ -1625,13 +1645,83 @@ static int x_io_err_handler(Display *dpy) {
 }
 
 static int is_planned_lifecycle_transition_ms(uint64_t tnow_ms, uint64_t boot_ms) {
-    if (tnow_ms >= boot_ms && (tnow_ms - boot_ms) < 15000) return 1;
+    if (tnow_ms >= boot_ms && (tnow_ms - boot_ms) < 25000) return 1;
     struct stat st;
     time_t now_s = time(NULL);
     if (stat(LIFECYCLE_TRANSITION_FILE, &st) == 0) {
-        if (now_s + 2 >= st.st_mtime && (now_s - st.st_mtime) < 20) return 1;
+        if (now_s + 2 >= st.st_mtime && (now_s - st.st_mtime) < 45) return 1;
     }
     return 0;
+}
+
+static void try_discover_xauthority(int force_rescan) {
+    const char *cur = getenv("XAUTHORITY");
+    if (!force_rescan && cur && *cur && access(cur, R_OK) == 0) return;
+
+    DIR *pd = opendir("/proc");
+    if (pd) {
+        struct dirent *ent;
+        while ((ent = readdir(pd)) != NULL) {
+            if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+            char cpath[64];
+            snprintf(cpath, sizeof(cpath), "/proc/%.20s/cmdline", ent->d_name);
+            int fd = open(cpath, O_RDONLY | O_CLOEXEC);
+            if (fd < 0) continue;
+            char buf[2048];
+            ssize_t n = read(fd, buf, sizeof(buf) - 1);
+            close(fd);
+            if (n <= 0) continue;
+            buf[n] = '\0';
+
+            const char *arg0 = buf;
+            const char *base = strrchr(arg0, '/');
+            base = base ? base + 1 : arg0;
+            if (strcmp(base, "Xorg") != 0 && strcmp(base, "X") != 0 && strcmp(base, "Xwayland") != 0) continue;
+
+            ssize_t pos = 0;
+            while (pos < n) {
+                const char *tok = buf + pos;
+                size_t tl = strlen(tok);
+                pos += (ssize_t)tl + 1;
+                if (strcmp(tok, "-auth") == 0 && pos < n) {
+                    const char *authp = buf + pos;
+                    if (authp[0] == '/' && access(authp, R_OK) == 0) {
+                        setenv("XAUTHORITY", authp, 1);
+                        closedir(pd);
+                        return;
+                    }
+                }
+            }
+        }
+        closedir(pd);
+    }
+
+    const char *fallbacks[] = { "/root/.Xauthority", "/home/tesla/.Xauthority", "/var/run/xauth/A:0-0", NULL };
+    for (int i = 0; fallbacks[i]; i++) {
+        if (access(fallbacks[i], R_OK) == 0) {
+            setenv("XAUTHORITY", fallbacks[i], 1);
+            return;
+        }
+    }
+    if (force_rescan) {
+        unsetenv("XAUTHORITY");
+    }
+}
+
+static Display *open_display_quietly(const char *disp_name, int quiet) {
+    if (!quiet) return XOpenDisplay(disp_name);
+    int saved_err = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 3);
+    int dn = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    if (saved_err >= 0 && dn >= 0) {
+        dup2(dn, STDERR_FILENO);
+    }
+    if (dn >= 0 && dn != STDERR_FILENO) close(dn);
+    Display *dpy = XOpenDisplay(disp_name);
+    if (saved_err >= 0) {
+        dup2(saved_err, STDERR_FILENO);
+        close(saved_err);
+    }
+    return dpy;
 }
 
 static int run_self_test(void) {
@@ -1702,18 +1792,51 @@ int main(int argc, char **argv) {
         }
     }
 
+    mkdir("/run/appstore/fontcache", 0755);
+    setenv("XDG_CACHE_HOME", "/run/appstore/fontcache", 1);
+    {
+        static const char fc_xml[] =
+            "<?xml version=\"1.0\"?>\n"
+            "<!DOCTYPE fontconfig SYSTEM \"fonts.dtd\">\n"
+            "<fontconfig>\n"
+            "  <include ignore_missing=\"yes\">/etc/fonts/fonts.conf</include>\n"
+            "  <cachedir>/run/appstore/fontcache</cachedir>\n"
+            "</fontconfig>\n";
+        int fcfd = open("/run/appstore/fonts.conf", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fcfd >= 0) {
+            ssize_t _w = write(fcfd, fc_xml, sizeof(fc_xml) - 1);
+            (void)_w;
+            close(fcfd);
+            setenv("FONTCONFIG_FILE", "/run/appstore/fonts.conf", 1);
+        }
+    }
+
     init_cairo_api();
 
     const char *disp_name = getenv("DISPLAY");
     if (!disp_name || !*disp_name) disp_name = ":0";
 
+    try_discover_xauthority(0);
     Display *dpy = NULL;
-    for (int tries = 0; tries < 30 && g_running; tries++) {
-        dpy = XOpenDisplay(disp_name);
+    int wait_logged = 0;
+    for (int tries = 0; g_running; tries++) {
+        if (tries > 0) try_discover_xauthority(1);
+        dpy = open_display_quietly(disp_name, tries > 0);
         if (dpy) break;
-        usleep(500000);
+        if (!wait_logged) {
+            wait_logged = 1;
+            fprintf(stderr, "[plaidbox-statusbar] waiting for X11 DISPLAY=%s...\n", disp_name);
+            fflush(stderr);
+        }
+        unsigned int sl_us = (tries < 20) ? 500000U : 2000000U;
+        for (unsigned int elapsed = 0; elapsed < sl_us && g_running; elapsed += 100000U) {
+            usleep(100000U);
+        }
     }
-    if (!dpy) { fprintf(stderr, "[plaidbox-statusbar] FATAL: cannot open DISPLAY=%s\n", disp_name); return 1; }
+    if (!dpy) {
+        mark_lifecycle_transition();
+        return 0;
+    }
 
     XSetErrorHandler(x_err_handler);
     XSetIOErrorHandler(x_io_err_handler);
@@ -2085,7 +2208,7 @@ int main(int argc, char **argv) {
                 if (pill_mapped) { pill_mapped = 0; XUnmapWindow(dpy, pill_win); XFlush(dpy); }
             } else {
                 PlacementResult pl;
-                scan_topbar_and_place(dpy, root, pill_win, pop_win, &qs,
+                scan_topbar_and_place(dpy, root, pill_win, pop_win, &qs, scr_w,
                                       vis_items, item_cnt, switch_cnt, active_sw, show_cc_fb,
                                       cur_pill_x, cur_pill_w, pill_mapped, &pl);
                 if (!pl.visible) {
